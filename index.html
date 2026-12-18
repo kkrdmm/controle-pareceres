@@ -329,6 +329,7 @@ function defaultState(){
     gruposConflito: [],
     departamentosExtras: ['ADM'],
     feriadosExtras: [],
+    recessos: [],
     bolsas: [],
     atualizadoEm: null
   };
@@ -363,6 +364,7 @@ async function loadState(){
     if(!state.gruposConflito) state.gruposConflito = [];
     if(!state.departamentosExtras) state.departamentosExtras = [];
     if(!state.feriadosExtras) state.feriadosExtras = [];
+    if(!state.recessos) state.recessos = [];
     if(!state.bolsas) state.bolsas = [];
     if(!state.departamentosExtras.some(d => normaliza(d)==='adm')) state.departamentosExtras.push('ADM');
     padronizarGrafiaDepartamentosExistentes();
@@ -622,8 +624,80 @@ function proximoDiaUtil(iso){
   return atual;
 }
 
+/* ---------- Recesso: suspensão da contagem de prazos ----------
+   Cada recesso tem início/fim reais e margens (padrão 14 dias antes e 14 depois).
+   A contagem fica suspensa de (início - margem antes) até (fim + margem depois - 1);
+   volta a valer em (fim + margem depois). */
+function intervaloSuspensao(r){
+  const ini = addDays(r.inicio, -(r.margemAntes==null?14:r.margemAntes));
+  const retoma = addDays(r.fim, (r.margemDepois==null?14:r.margemDepois));
+  return { ini, fim: addDays(retoma, -1), retoma };
+}
+function intervalosSuspensao(){
+  return (state.recessos||[]).filter(r=>r.inicio && r.fim).map(intervaloSuspensao).sort((a,b)=>a.ini.localeCompare(b.ini));
+}
+function suspensaoDoDia(iso){
+  return intervalosSuspensao().find(i => iso >= i.ini && iso <= i.fim) || null;
+}
+function emSuspensao(iso){ return !!suspensaoDoDia(iso); }
+function pularSuspensao(iso){
+  let atual = iso, s;
+  while((s = suspensaoDoDia(atual))) atual = addDays(s.fim, 1);
+  return atual;
+}
+/* Soma 'dias' corridos a partir de dataBase sem contar os dias suspensos, e empurra para dia útil. */
 function calcularPrazo(dataBase, dias){
-  return proximoDiaUtil(addDays(dataBase, dias));
+  const ivs = intervalosSuspensao();
+  let data = dataBase, restantes = Number(dias);
+  if(!ivs.length) return proximoDiaUtil(addDays(dataBase, dias));
+  while(restantes > 0){
+    data = addDays(data, 1);
+    if(!emSuspensao(data)) restantes--;
+  }
+  let guarda = 0;
+  while(guarda++ < 10){
+    const ajustado = pularSuspensao(proximoDiaUtil(data));
+    if(ajustado === data) break;
+    data = ajustado;
+  }
+  return data;
+}
+/* Desloca um prazo já salvo pelos dias suspensos que ocorrem entre a base e o prazo. */
+function deslocarPrazoPeloRecesso(prazo, base, rec){
+  if(!prazo) return prazo;
+  const iv = intervaloSuspensao(rec);
+  if(prazo < iv.ini) return prazo;
+  const ini = (base && base >= iv.ini) ? addDays(base, 1) : iv.ini;
+  if(ini > iv.fim) return prazo;
+  const dias = diasEntre(ini, iv.fim) + 1;
+  return pularSuspensao(proximoDiaUtil(addDays(prazo, dias)));
+}
+function aplicarRecessoAosPrazosAbertos(rec){
+  let n = 0;
+  state.pareceres.forEach(p=>{
+    if(p.dataConclusao) return;
+    p.ajustesRecesso = p.ajustesRecesso || [];
+    if(p.ajustesRecesso.some(a=>a.id===rec.id)) return;
+    const aj = { id: rec.id, prazoFase1: p.prazoFase1, prazoFase2: p.prazoFase2 };
+    const n1 = deslocarPrazoPeloRecesso(p.prazoFase1, p.dataSolicitacaoAtual, rec);
+    // a base do prazo da 2ª fase não é guardada: usa-se a própria data do aviso quando existir
+    const baseF2 = p.ultimoAvisoEmail && p.ultimoAvisoEmail.data ? p.ultimoAvisoEmail.data : null;
+    const n2 = deslocarPrazoPeloRecesso(p.prazoFase2, baseF2, rec);
+    if(n1 !== p.prazoFase1 || n2 !== p.prazoFase2){
+      p.prazoFase1 = n1; p.prazoFase2 = n2; p.ajustesRecesso.push(aj); n++;
+    }
+  });
+  return n;
+}
+function reverterRecessoDosPrazos(recId){
+  state.pareceres.forEach(p=>{
+    if(!p.ajustesRecesso) return;
+    const i = p.ajustesRecesso.findIndex(a=>a.id===recId);
+    if(i<0) return;
+    const aj = p.ajustesRecesso[i];
+    if(!p.dataConclusao){ p.prazoFase1 = aj.prazoFase1; p.prazoFase2 = aj.prazoFase2; }
+    p.ajustesRecesso.splice(i,1);
+  });
 }
 function normaliza(str){ return String(str||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim(); }
 function escapeHtml(str){ const d = document.createElement('div'); d.textContent = str==null?'':str; return d.innerHTML; }
@@ -779,10 +853,18 @@ function padronizarGrafiaDepartamentosExistentes(){
 }
 
 function primeiroDiaUtilAposPrazo(prazo){
-  return proximoDiaUtil(addDays(prazo, 1));
+  let d = proximoDiaUtil(addDays(prazo, 1));
+  let guarda = 0;
+  while(guarda++ < 10){
+    const aj = proximoDiaUtil(pularSuspensao(d));
+    if(aj === d) break;
+    d = aj;
+  }
+  return d;
 }
 
 function prazoRealmenteVencido(prazo){
+  if(emSuspensao(todayIso())) return false; // contagem suspensa: nada vence durante o recesso
   return todayIso() >= primeiroDiaUtilAposPrazo(prazo);
 }
 
@@ -1157,6 +1239,16 @@ function ordenarPareceres(lista){
   return copia;
 }
 
+function bannerRecesso(){
+  const hoje = todayIso();
+  const ivs = intervalosSuspensao();
+  const atual = ivs.find(i => hoje >= i.ini && hoje <= i.fim);
+  if(atual) return `<div class="flash" style="background:#fff4d6;border-color:#e0b64a;color:#6b4e00;">⏸ Contagem de prazos <strong>suspensa</strong> (recesso). Volta a valer em <strong>${fmtDate(atual.retoma)}</strong>; nenhum parecer é considerado atrasado até lá.</div>`;
+  const prox = ivs.find(i => i.ini > hoje && diasEntre(hoje, i.ini) <= 30);
+  if(prox) return `<div class="flash" style="background:#fff4d6;border-color:#e0b64a;color:#6b4e00;">Recesso próximo: a contagem de prazos será suspensa em <strong>${fmtDate(prox.ini)}</strong> e volta em <strong>${fmtDate(prox.retoma)}</strong>.</div>`;
+  return '';
+}
+
 function render(){
   const app = document.getElementById('app');
   const alertas = alertasPendentes();
@@ -1191,6 +1283,7 @@ function render(){
     </div>
 
     ${flashMsg ? `<div class="flash">${flashMsg}</div>` : ''}
+    ${bannerRecesso()}
 
     ${conflitoRemoto ? `
       <div class="alert-card">
@@ -1226,6 +1319,7 @@ function render(){
     document.getElementById('btn-pareceristas').onclick = () => abrirModalPareceristas();
     document.getElementById('btn-departamentos').onclick = abrirModalDepartamentos;
     document.getElementById('btn-feriados').onclick = abrirModalFeriados;
+    document.getElementById('btn-recesso').onclick = abrirModalRecesso;
     document.getElementById('btn-grupos').onclick = abrirModalGrupos;
     document.getElementById('btn-conflitos').onclick = abrirModalConflitos;
     document.getElementById('btn-email-template').onclick = abrirModalTemplate;
@@ -1357,6 +1451,7 @@ function paginaPareceres(lista){
       <button class="btn-ghost" id="btn-pareceristas">Pareceristas</button>
       <button class="btn-ghost" id="btn-departamentos">Departamentos</button>
       <button class="btn-ghost" id="btn-feriados">Feriados</button>
+      <button class="btn-ghost" id="btn-recesso">Recesso</button>
       <button class="btn-ghost" id="btn-grupos">Grupos de departamentos</button>
       <button class="btn-ghost" id="btn-conflitos">Conflitos de interesse</button>
       <button class="btn-ghost" id="btn-email-template">Modelo de e-mail</button>
@@ -2914,6 +3009,79 @@ function abrirModalDepartamentos(){
       state.departamentosExtras.push(val);
       saveState();
       desenhar();
+    };
+  };
+  desenhar();
+}
+
+/* ---------- Modal: recesso (suspensão da contagem de prazos) ---------- */
+
+function abrirModalRecesso(){
+  const overlay = criarOverlay();
+  const desenhar = () => {
+    const lista = (state.recessos||[]).slice().sort((a,b)=>a.inicio.localeCompare(b.inicio));
+    overlay.innerHTML = `
+      <div class="modal modal-wide">
+        <h2>Recesso das atividades</h2>
+        <p class="field-hint" style="margin-bottom:1rem;">
+          Durante o recesso (e nas margens antes e depois dele) a contagem de todos os prazos fica suspensa: o relógio para e retoma de onde estava. Os pareceres em aberto têm o prazo deslocado automaticamente, nenhum aparece como atrasado e nenhum alerta de cobrança dispara durante a suspensão. O relatório continua usando o tempo bruto em dias corridos.
+        </p>
+        ${lista.length ? `<div class="list-scroll" style="max-height:220px;">
+          ${lista.map(r=>{ const iv = intervaloSuspensao(r); return `
+            <div class="parecerista-row">
+              <span><strong>${fmtDate(r.inicio)} a ${fmtDate(r.fim)}</strong>${r.descricao?` — ${escapeHtml(r.descricao)}`:''}<br>
+              <span class="muted">Contagem suspensa de ${fmtDate(iv.ini)} a ${fmtDate(iv.fim)}; volta a valer em ${fmtDate(iv.retoma)} (${diasEntre(iv.ini, iv.fim)+1} dias)</span></span>
+              <button class="icon-btn danger" data-del-recesso="${r.id}" aria-label="Remover recesso" title="Remover">✕</button>
+            </div>`; }).join('')}
+        </div>` : `<p class="field-hint">Nenhum recesso cadastrado.</p>`}
+        <div class="field-row" style="margin-top:1rem;">
+          <div class="field"><label for="f-rec-ini">Início do recesso</label><input id="f-rec-ini" type="date"></div>
+          <div class="field"><label for="f-rec-fim">Fim do recesso</label><input id="f-rec-fim" type="date"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="f-rec-antes">Dias de margem antes</label><input id="f-rec-antes" type="number" min="0" value="14"></div>
+          <div class="field"><label for="f-rec-depois">Dias de margem depois</label><input id="f-rec-depois" type="number" min="0" value="14"></div>
+        </div>
+        <div class="field"><label for="f-rec-desc">Descrição (opcional)</label><input id="f-rec-desc" type="text" placeholder="Ex: Recesso de fim de ano"></div>
+        <p class="field-hint" id="rec-previa" style="margin:0.4rem 0;"></p>
+        <div class="field-error" id="err-rec"></div>
+        <div class="modal-actions" style="justify-content:flex-start;">
+          <button class="btn-ghost btn-sm" id="add-recesso">Adicionar recesso</button>
+        </div>
+        <div class="modal-actions"><button class="btn-ghost" id="fechar-recesso">Fechar</button></div>
+      </div>`;
+    const previa = () => {
+      const ini = document.getElementById('f-rec-ini').value, fim = document.getElementById('f-rec-fim').value;
+      const a = Number(document.getElementById('f-rec-antes').value||0), d = Number(document.getElementById('f-rec-depois').value||0);
+      const el = document.getElementById('rec-previa');
+      if(!ini || !fim || fim < ini){ el.textContent=''; return; }
+      const iv = intervaloSuspensao({inicio:ini, fim, margemAntes:a, margemDepois:d});
+      el.innerHTML = `Contagem suspensa de <strong>${fmtDate(iv.ini)}</strong> a <strong>${fmtDate(iv.fim)}</strong>; volta a valer em <strong>${fmtDate(iv.retoma)}</strong>.`;
+    };
+    ['f-rec-ini','f-rec-fim','f-rec-antes','f-rec-depois'].forEach(id=>document.getElementById(id).addEventListener('input', previa));
+    document.getElementById('fechar-recesso').onclick = () => { fecharOverlay(); render(); };
+    document.querySelectorAll('[data-del-recesso]').forEach(el=>{
+      el.onclick = () => {
+        if(!confirm('Remover este recesso? Os prazos dos pareceres em aberto voltam ao valor anterior.')) return;
+        reverterRecessoDosPrazos(el.dataset.delRecesso);
+        state.recessos = state.recessos.filter(r=>r.id!==el.dataset.delRecesso);
+        saveState(); desenhar();
+      };
+    });
+    document.getElementById('add-recesso').onclick = () => {
+      const ini = document.getElementById('f-rec-ini').value, fim = document.getElementById('f-rec-fim').value;
+      const a = Number(document.getElementById('f-rec-antes').value||0), d = Number(document.getElementById('f-rec-depois').value||0);
+      const erro = document.getElementById('err-rec'); erro.textContent = '';
+      if(!ini || !fim){ erro.textContent = 'Informe início e fim do recesso.'; return; }
+      if(fim < ini){ erro.textContent = 'O fim não pode ser anterior ao início.'; return; }
+      if(a<0 || d<0){ erro.textContent = 'As margens não podem ser negativas.'; return; }
+      const novo = { id: 'rec' + Date.now(), inicio: ini, fim, margemAntes: a, margemDepois: d, descricao: document.getElementById('f-rec-desc').value.trim() };
+      const ivNovo = intervaloSuspensao(novo);
+      if(intervalosSuspensao().some(i => !(ivNovo.fim < i.ini || ivNovo.ini > i.fim))){ erro.textContent = 'Esse período se sobrepõe a um recesso já cadastrado.'; return; }
+      state.recessos.push(novo);
+      const n = aplicarRecessoAosPrazosAbertos(novo);
+      flashMsg = `Recesso cadastrado. ${n} parecer(es) em aberto tiveram o prazo deslocado.`;
+      saveState(); desenhar();
     };
   };
   desenhar();
